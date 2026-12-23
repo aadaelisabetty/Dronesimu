@@ -1,4 +1,9 @@
 # Pythonin virtuaaliympäristö
 venv/
- __pycache__/
+__pycache__/
 *.pyc
+
+# Paikalliset SQLite-tietokannat
+*.db
+*.db-wal
+*.db-shm

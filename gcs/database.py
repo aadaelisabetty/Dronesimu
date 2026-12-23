@@ -1,111 +1,70 @@
-import sqlite3
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
+import sqlite3
+
+DB_PATH = Path(__file__).resolve().parent / "gcs.db"
+
 
 def luo_yhteys():
-    """Luo yhteyden SQLite-tietokantaan. Jos tiedostoa ei ole, se luodaan."""
-    return sqlite3.connect("uas-maa-asema.db")
+    """Luo yhteyden GCS:n SQLite-tietokantaan."""
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
 
 def alusta_tietokanta():
-    """Rakentaa tietokannan taulut suunnitellun ER-kaavion pohjalta."""
-    conn = luo_yhteys()
-    cursor = conn.cursor()
-
-    # 1. LENTO-taulu (Päätaulu lennon perustiedoille)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS lento (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            pvm_aika TEXT,
-            tehtava_tyyppi TEXT
+    """Rakentaa GCS-tietokannan taulut (lento ja reittipiste)."""
+    with closing(luo_yhteys()) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lento (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pvm_aika TEXT NOT NULL,
+                tehtava_tyyppi TEXT NOT NULL
+            )
+            """
         )
-    ''')
-
-    # 2. REITTIPISTE-taulu (Kartalle piirretyt pisteet, viittaa LENTO-tauluun)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS reittipiste (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            lento_id INTEGER,
-            lat REAL,
-            lon REAL,
-            jarjestysnumero INTEGER,
-            FOREIGN KEY(lento_id) REFERENCES lento(id)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reittipiste (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lento_id INTEGER NOT NULL,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                jarjestysnumero INTEGER NOT NULL,
+                FOREIGN KEY (lento_id) REFERENCES lento(id) ON DELETE CASCADE
+            )
+            """
         )
-    ''')
 
-    # 3. HAVAINTO-taulu (Tekoälyn poikkeamahavainnot, viittaa LENTO-tauluun)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS havainto (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            lento_id INTEGER,
-            lat REAL,
-            lon REAL,
-            luokka TEXT,
-            luotettavuus REAL,
-            FOREIGN KEY(lento_id) REFERENCES lento(id)
-        )
-    ''')
-
-    conn.commit()
-    conn.close()
 
 def tallenna_reitti(tehtava_tyyppi, koordinaatit):
-    """Ottaa vastaan reitin käyttöliittymästä ja tallentaa sen kantaan."""
-    conn = luo_yhteys()
-    cursor = conn.cursor()
-
-    # Tallennetaan ensin uusi lento aikaleiman kera//Huomaa aikaleima vielä muodossa vuosi ekana
+    """Tallentaa uuden lennon ja siihen kuuluvat reittipisteet."""
     pvm = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute("INSERT INTO lento (pvm_aika, tehtava_tyyppi) VALUES (?, ?)", (pvm, tehtava_tyyppi))
-    
-    # Otetaan talteen juuri luodun lennon ID
-    lento_id = cursor.lastrowid
-
-    # Sidotaan jokainen koordinaatti äsken luotuun lentoon
-    for index, piste in enumerate(koordinaatit):
-        cursor.execute(
-            "INSERT INTO reittipiste (lento_id, lat, lon, jarjestysnumero) VALUES (?, ?, ?, ?)",
-            (lento_id, piste[0], piste[1], index + 1)
+    with closing(luo_yhteys()) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO lento (pvm_aika, tehtava_tyyppi) VALUES (?, ?)",
+            (pvm, tehtava_tyyppi),
         )
-
-    conn.commit()
-    conn.close()
-    
-    # Palautetaan lennon ID, jotta  se jää käyttäjälle tietoon
+        lento_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO reittipiste (lento_id, lat, lon, jarjestysnumero) VALUES (?, ?, ?, ?)",
+            [(lento_id, lat, lon, idx) for idx, (lat, lon) in enumerate(koordinaatit, start=1)],
+        )
     return lento_id
 
+
 def hae_lennot():
-    """Hakee ja palauttaa kaikki tallennetut lennot tietokannasta."""
-    conn = luo_yhteys()
-    cursor = conn.cursor()
-    
-    # Haetaan data lento-taulusta, uusin ensin (DESC)
-    cursor.execute("SELECT id, pvm_aika, tehtava_tyyppi FROM lento ORDER BY id DESC")
-    lennot = cursor.fetchall()
-    
-    conn.close()
-    return lennot
+    """Hakee kaikki tallennetut lennot uusimmasta vanhimpaan."""
+    with closing(luo_yhteys()) as conn:
+        return conn.execute(
+            "SELECT id, pvm_aika, tehtava_tyyppi FROM lento ORDER BY id DESC"
+        ).fetchall()
 
-def tallenna_havainto(lento_id, lat, lon, luokka, luotettavuus):
-    """
-    Tallentaa konenäön (ML) tekemän satelliittikuvahavainnon tietokantaan.
-    Georeferoitu data (lat, lon) yhdistetään aktiiviseen lentoon.
-    """
-    conn = luo_yhteys()
-    cursor = conn.cursor()
-    
-    # Syötetään tekoälyn havainnot havainto-tauluun
-    cursor.execute(
-        "INSERT INTO havainto (lento_id, lat, lon, luokka, luotettavuus) VALUES (?, ?, ?, ?, ?)",
-        (lento_id, lat, lon, luokka, luotettavuus)
-    )
-    
-    havainto_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    
-    return havainto_id
 
-# Testissä muistutusviesti kun en muista mihin jään
 if __name__ == "__main__":
     alusta_tietokanta()
-    print("tietokanta tehty")
-IndentationError
+    print(f"GCS-tietokanta alustettu: {DB_PATH}")
+
